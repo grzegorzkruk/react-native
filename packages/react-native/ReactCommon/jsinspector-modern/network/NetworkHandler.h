@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <list>
+#include <map>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -66,6 +67,11 @@ class NetworkHandler {
       const std::string &requestId,
       const cdp::network::Request &request,
       const std::optional<cdp::network::Response> &redirectResponse);
+
+  /**
+   * @cdp Network.requestServedFromCache
+   */
+  void onRequestServedFromCache(const std::string &requestId);
 
   /**
    * @cdp Network.requestWillBeSentExtraInfo

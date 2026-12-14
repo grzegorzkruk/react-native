@@ -23,6 +23,7 @@ import type {
   LayoutRectangle,
   MouseEvent,
   PointerEvent,
+  SafeAreaInsetsChangeEvent,
 } from '../../Types/CoreEventTypes';
 import type {
   AccessibilityActionEvent,
@@ -62,6 +63,27 @@ type DirectEventProps = Readonly<{
    * See https://reactnative.dev/docs/view#onlayout
    */
   onLayout?: ?(event: LayoutChangeEvent) => unknown,
+
+  /**
+   * Invoked when this view's safe-area insets change, with:
+   *
+   * `{nativeEvent: {insets: {top, right, bottom, left}}}`
+   *
+   * `insets` measure how far the view extends into the unsafe area, in points
+   * on iOS and dp on Android, not display pixels. Content padding does not
+   * affect them.
+   *
+   * Android measures full rendered bounds when the combined transform is
+   * translation/scaling; partial clipping does not change them. Other transforms
+   * or unavailable geometry emit no update, not zeros.
+   *
+   * Dispatched synchronously so rendering updates apply in the same frame.
+   *
+   * @experimental
+   */
+  experimental_onSafeAreaInsetsChange?: ?(
+    event: SafeAreaInsetsChangeEvent,
+  ) => unknown,
 
   /**
    * When `accessible` is `true`, the system will invoke this function when the
@@ -304,6 +326,18 @@ export type ViewPropsAndroid = Readonly<{
    * @platform android
    */
   renderToHardwareTextureAndroid?: ?boolean,
+
+  /**
+   * With `removeClippedSubviews`, how far outside the visible area, in dp, a
+   * subview may be and still stay attached. Use it when subviews are drawn
+   * outside their layout box, e.g. translated into view by a scroll-linked
+   * animation, so they are not detached while visible.
+   *
+   * @default `0`
+   *
+   * @platform android
+   */
+  removeClippedSubviewsMargin?: ?number,
 
   /**
    * Designates the next view to receive focus when the user navigates down.

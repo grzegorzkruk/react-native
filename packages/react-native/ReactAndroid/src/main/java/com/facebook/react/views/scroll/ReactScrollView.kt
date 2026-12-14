@@ -141,7 +141,6 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
   override var removeClippedSubviews: Boolean
     get() = _removeClippedSubviews
     set(value) {
-      if (ReactNativeFeatureFlags.disableSubviewClippingAndroid()) return
       if (value && clippingRect == null) clippingRect = Rect()
       _removeClippedSubviews = value
       updateClippingRect()
@@ -188,6 +187,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
   private var dragging = false
   private var pagingEnabled = false
   private var postTouchRunnable: Runnable? = null
+  private var momentumEndPending = false
   private var sendMomentumEvents = false
   private var scrollPerfTag: String? = null
   private var endBackground: Drawable? = null
@@ -235,6 +235,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
     dragging = false
     pagingEnabled = false
     postTouchRunnable = null
+    momentumEndPending = false
     _removeClippedSubviews = false
     scrollEnabled = true
     sendMomentumEvents = false
@@ -557,6 +558,14 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
   override fun shouldDelayChildPressedState(): Boolean =
       hasChildPressedStateDelay ?: super.shouldDelayChildPressedState()
 
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+      // Defensive cleanup for new gesture
+      stopNestedScroll()
+    }
+    return super.dispatchTouchEvent(ev)
+  }
+
   override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
     if (!scrollEnabled) return false
     if (!PointerEvents.canChildrenBeTouchTarget(pointerEvents)) return true
@@ -590,7 +599,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
 
     velocityHelper.calculateVelocity(ev)
     val action = ev.actionMasked
-    if (action == MotionEvent.ACTION_UP && dragging) {
+    if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && dragging) {
       ReactScrollViewHelper.updateFabricScrollState(this)
       val velocityX = velocityHelper.xVelocity
       val velocityY = velocityHelper.yVelocity
@@ -636,7 +645,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
           }
           postTouchRunnable = Runnable {
             postTouchRunnable = null
-            var velocityY = (-vScroll.sign).toInt()
+            var velocityY = (if (isVerticallyInverted()) vScroll.sign else -vScroll.sign).toInt()
             if (disableIntervalMomentum) {
               velocityY = 0
             }
@@ -652,6 +661,20 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
     }
 
     return super.dispatchGenericMotionEvent(ev)
+  }
+
+  override fun onGenericMotionEvent(ev: MotionEvent): Boolean {
+    if (ev.actionMasked != MotionEvent.ACTION_SCROLL || !isVerticallyInverted()) {
+      return super.onGenericMotionEvent(ev)
+    }
+    // Android maps pointer coordinates through view transforms but not scroll axis values, so wheel
+    // and joystick input would otherwise scroll a vertically inverted view backwards.
+    val invertedEvent = obtainWithInvertedVerticalScroll(ev)
+    return try {
+      super.onGenericMotionEvent(invertedEvent)
+    } finally {
+      invertedEvent.recycle()
+    }
   }
 
   override fun executeKeyEvent(event: KeyEvent): Boolean {
@@ -767,10 +790,35 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
   }
 
   public override fun onDraw(canvas: Canvas) {
-    if (_overflow != Overflow.VISIBLE) {
-      BackgroundStyleApplicator.clipToPaddingBox(this, canvas)
-    }
+    BackgroundStyleApplicator.updatePaddingBoxClip(this, canvas, _overflow != Overflow.VISIBLE)
     super.onDraw(canvas)
+  }
+
+  /**
+   * Returns the padding box when overflow is not visible, so that systems querying
+   * [View.getClipBounds] can determine this view's clipping region. The rect is not offset by the
+   * scroll position: scrolling only translates children, not this view's own clip.
+   */
+  override fun getClipBounds(): Rect? {
+    if (
+        ReactNativeFeatureFlags.syncAndroidClipBoundsWithOverflow() && _overflow != Overflow.VISIBLE
+    ) {
+      val rect = Rect()
+      BackgroundStyleApplicator.getPaddingBoxRect(this, rect)
+      return rect
+    }
+    return super.getClipBounds()
+  }
+
+  /** See [getClipBounds]. */
+  override fun getClipBounds(outRect: Rect): Boolean {
+    if (
+        ReactNativeFeatureFlags.syncAndroidClipBoundsWithOverflow() && _overflow != Overflow.VISIBLE
+    ) {
+      BackgroundStyleApplicator.getPaddingBoxRect(this, outRect)
+      return true
+    }
+    return super.getClipBounds(outRect)
   }
 
   /**
@@ -785,6 +833,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
     if (sendMomentumEvents) {
       enableFpsListener()
       ReactScrollViewHelper.emitScrollMomentumBeginEvent(this, velocityX, velocityY)
+      momentumEndPending = true
     }
 
     activelyScrolling = false
@@ -807,7 +856,8 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
 
               if (stableFrames >= 3) {
                 postTouchRunnable = null
-                if (sendMomentumEvents) {
+                if (momentumEndPending) {
+                  momentumEndPending = false
                   ReactScrollViewHelper.emitScrollMomentumEndEvent(this@ReactScrollView)
                 }
                 // Kotlin name is notifyUserDrivenScrollEnded; the _internal suffix is
@@ -835,6 +885,15 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
       removeCallbacks(postTouchRunnable)
       postTouchRunnable = null
       getFlingAnimator().cancel()
+    }
+    if (momentumEndPending) {
+      momentumEndPending = false
+      // A drag emits its own begin/end pair. Any other touch won't, so finish this fling now.
+      if (!dragging) {
+        ReactScrollViewHelper.emitScrollMomentumEndEvent(this)
+        ReactScrollViewHelper.notifyUserDrivenScrollEnded(this)
+        disableFpsListener()
+      }
     }
   }
 
@@ -1313,4 +1372,46 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
 
   override fun getFlingExtrapolatedDistance(velocity: Int): Int =
       ReactScrollViewHelper.predictFinalScrollPosition(this, 0, velocity, 0, getMaxScrollY()).y
+}
+
+/** Whether transforms on this view or its ancestors flip it vertically on screen. */
+private fun View.isVerticallyInverted(): Boolean {
+  val down = floatArrayOf(0f, 1f)
+  var view: View? = this
+  while (view != null) {
+    view.matrix.mapVectors(down)
+    view = view.parent as? View
+  }
+  return down[1] < 0
+}
+
+/** Copies [event] with its vertical scroll axis negated. The caller must recycle the copy. */
+private fun obtainWithInvertedVerticalScroll(event: MotionEvent): MotionEvent {
+  val properties =
+      Array(event.pointerCount) { i ->
+        MotionEvent.PointerProperties().also { event.getPointerProperties(i, it) }
+      }
+  val coords =
+      Array(event.pointerCount) { i ->
+        MotionEvent.PointerCoords().apply {
+          event.getPointerCoords(i, this)
+          setAxisValue(MotionEvent.AXIS_VSCROLL, -getAxisValue(MotionEvent.AXIS_VSCROLL))
+        }
+      }
+  return MotionEvent.obtain(
+      event.downTime,
+      event.eventTime,
+      event.action,
+      event.pointerCount,
+      properties,
+      coords,
+      event.metaState,
+      event.buttonState,
+      event.xPrecision,
+      event.yPrecision,
+      event.deviceId,
+      event.edgeFlags,
+      event.source,
+      event.flags,
+  )
 }

@@ -116,28 +116,12 @@ const getPreset = (src, options, babel) => {
     transformProfile === 'hermes-stable' ||
     transformProfile === 'hermes-canary';
 
-  // We enable regenerator in Hermes V1 dev builds for the time being because
-  // Hermes V1 doesn't yet fully support debugging native generators.
-  // (e.g. - it's not possible to inspect local variables when paused in a
-  // generator).
-  //
-  // Use native generators in release mode because it has already yielded perf
-  // wins. The next release of Hermes V1 will close this gap, so this won't
-  // be permanent.
-  const enableRegenerator = isHermesProfile && dev;
-
-  // Preserve class syntax and related features for Hermes V1 profiles.
+  // Preserve class syntax, including fields, private elements and static
+  // blocks, for Hermes V1 profiles.
   const preserveClasses = isHermesProfile;
 
-  // Private fields can only be preserved when the surrounding class syntax is
-  // also preserved. Babel's class transform requires the private transforms.
-  const preserveClassPrivate =
-    preserveClasses &&
-    TRUE_VALS.has(
-      options.customTransformOptions?.unstable_preserveClassPrivate,
-    );
-
-  // Preserve async/await syntax if the experiment is enabled.
+  // Preserve async/await syntax if the experiment is enabled. Async generators
+  // are still lowered: Hermes compiles them only behind a compiler flag.
   const preserveAsync = TRUE_VALS.has(
     options.customTransformOptions?.unstable_preserveAsync,
   );
@@ -147,9 +131,17 @@ const getPreset = (src, options, babel) => {
     options.customTransformOptions?.unstable_preserveBlockScoping,
   );
 
-  // Preserve destructuring syntax if the experiment is enabled.
+  // `enableBabelRuntime` (a boolean toggle or a string @babel/runtime version to
+  // pin) and `babelRuntimeModuleName` (the module helpers are imported from) may
+  // be provided via options or, for programmatic callers such as Metro, via
+  // Babel caller data. Options take precedence over caller data, consistent with
+  // the other options resolved here.
+  const enableBabelRuntime =
+    options.enableBabelRuntime ?? babel?.caller(getEnableBabelRuntime) ?? true;
+
+  // Preserve destructuring syntax by default, as Hermes supports it natively.
   const preserveDestructuring = TRUE_VALS.has(
-    options.customTransformOptions?.unstable_preserveDestructuring,
+    options.customTransformOptions?.unstable_preserveDestructuring ?? true,
   );
 
   const isNull = src == null;
@@ -204,13 +196,10 @@ const getPreset = (src, options, babel) => {
     extraPlugins.push([require('@babel/plugin-transform-classes')]);
   }
 
-  extraPlugins.push([
-    require('@babel/plugin-transform-named-capturing-groups-regex'),
-  ]);
-  // Needed for regenerator
-  if (enableRegenerator) {
+  // Hermes V1 supports named capture groups natively.
+  if (!isHermesProfile) {
     extraPlugins.push([
-      require('@babel/plugin-transform-optional-catch-binding'),
+      require('@babel/plugin-transform-named-capturing-groups-regex'),
     ]);
   }
 
@@ -220,11 +209,15 @@ const getPreset = (src, options, babel) => {
       {useBuiltIns: true},
     ]);
   }
-  if (!preserveAsync && (isNull || src.indexOf('async') !== -1)) {
+  if (isNull || src.indexOf('async') !== -1) {
     extraPlugins.push([
       require('@babel/plugin-transform-async-generator-functions'),
     ]);
-    extraPlugins.push([require('@babel/plugin-transform-async-to-generator')]);
+    if (!preserveAsync) {
+      extraPlugins.push([
+        require('@babel/plugin-transform-async-to-generator'),
+      ]);
+    }
   }
   if (
     isNull ||
@@ -233,48 +226,10 @@ const getPreset = (src, options, babel) => {
   ) {
     extraPlugins.push([require('@babel/plugin-transform-react-display-name')]);
   }
-  // This is also needed for regenerator
-  if (enableRegenerator && (isNull || src.indexOf('?.') !== -1)) {
-    extraPlugins.push([
-      require('@babel/plugin-transform-optional-chaining'),
-      {loose: true},
-    ]);
-  }
-  // This is also needed for regenerator
-  if (enableRegenerator && (isNull || src.indexOf('??') !== -1)) {
-    extraPlugins.push([
-      require('@babel/plugin-transform-nullish-coalescing-operator'),
-      {loose: true},
-    ]);
-  }
 
   if (dev && !options.disableDeepImportWarnings) {
     firstPartyPlugins.push([require('../plugin-warn-on-deep-imports.js')]);
   }
-
-  if (dev && !options.useTransformReactJSXExperimental) {
-    extraPlugins.push([require('@babel/plugin-transform-react-jsx-source')]);
-    extraPlugins.push([require('@babel/plugin-transform-react-jsx-self')]);
-  }
-
-  if (
-    enableRegenerator &&
-    (isNull || (src.indexOf('for') !== -1 && src.indexOf('of') !== -1))
-  ) {
-    // Needed for regenerator
-    extraPlugins.push([
-      require('@babel/plugin-transform-for-of'),
-      {loose: true},
-    ]);
-  }
-
-  // `enableBabelRuntime` (a boolean toggle or a string @babel/runtime version to
-  // pin) and `babelRuntimeModuleName` (the module helpers are imported from) may
-  // be provided via options or, for programmatic callers such as Metro, via
-  // Babel caller data. Options take precedence over caller data, consistent with
-  // the other options resolved here.
-  const enableBabelRuntime =
-    options.enableBabelRuntime ?? babel?.caller(getEnableBabelRuntime) ?? true;
 
   if (enableBabelRuntime !== false) {
     // A string value pins a specific runtime version to optimize output.
@@ -288,15 +243,13 @@ const getPreset = (src, options, babel) => {
       require('@babel/plugin-transform-runtime'),
       {
         helpers: true,
-        regenerator: enableRegenerator,
+        regenerator: false,
         ...(isVersion && {version: enableBabelRuntime}),
         ...(babelRuntimeModuleName != null && {
           moduleName: babelRuntimeModuleName,
         }),
       },
     ]);
-  } else if (enableRegenerator) {
-    extraPlugins.push([require('@babel/plugin-transform-regenerator')]);
   }
 
   return {
@@ -306,7 +259,10 @@ const getPreset = (src, options, babel) => {
       // the flow strip types plugin must go BEFORE class properties!
       // there'll be a test case that fails if you don't.
       {
-        plugins: [require('@babel/plugin-transform-flow-strip-types')],
+        plugins: [
+          [require('babel-plugin-transform-flow-enums')],
+          [require('@babel/plugin-transform-flow-strip-types')],
+        ],
       },
       {
         plugins: [
@@ -318,16 +274,14 @@ const getPreset = (src, options, babel) => {
               ...options.hermesParserOptions,
             },
           ],
-          [require('babel-plugin-transform-flow-enums')],
           ...(preserveBlockScoping
             ? []
             : [[require('@babel/plugin-transform-block-scoping')]]),
           ...(preserveClasses
             ? []
-            : [[require('@babel/plugin-transform-class-properties'), {loose}]]),
-          ...(preserveClassPrivate
-            ? []
             : [
+                [require('@babel/plugin-transform-class-properties'), {loose}],
+                [require('@babel/plugin-transform-class-static-block')],
                 [require('@babel/plugin-transform-private-methods'), {loose}],
                 [
                   require('@babel/plugin-transform-private-property-in-object'),
@@ -337,7 +291,9 @@ const getPreset = (src, options, babel) => {
           [require('@babel/plugin-syntax-dynamic-import')],
           [require('@babel/plugin-syntax-export-default-from')],
           ...passthroughSyntaxPlugins,
-          [require('@babel/plugin-transform-unicode-regex')],
+          ...(isHermesProfile
+            ? [[require('@babel/plugin-transform-unicode-property-regex')]]
+            : [[require('@babel/plugin-transform-unicode-regex')]]),
         ],
       },
       {
